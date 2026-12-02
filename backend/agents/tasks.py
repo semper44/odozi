@@ -217,7 +217,6 @@ def extract_test_coverage(path):
 
 
 
-
 user_payload = {
     "constraints": [
 
@@ -1303,7 +1302,7 @@ def process_agentic_chat_turn_task(
                 }
             )
 
-        print("🗂️ FULL STRUCTURAL DATA RECOVERED:")
+        print("FULL STRUCTURAL DATA RECOVERED:")
         print(result.active_rules)
 
         print(prompt_tokens,"chim",completion_tokens,"uche",total_cost)
@@ -1363,8 +1362,7 @@ def process_agentic_chat_turn_task(
         if cached_details is not None:
             cached_repos = cached_details.get("repo_names",{})
 
-            print(
-                f"[CACHE HIT] Celery successfully loaded repositories for key: {cached_repos}")
+            print(f"[CACHE HIT] Celery successfully loaded repositories for key: {cached_repos}")
 
         else:
 
@@ -1443,9 +1441,7 @@ def process_agentic_chat_turn_task(
 
             except requests.RequestException as e:
 
-                print(
-                    f"Error occurred while fetching repositories: {e}"
-                )
+                print(f"Error occurred while fetching repositories: {e}")
 
                 async_to_sync(
                     channel_layer.group_send
@@ -1857,7 +1853,6 @@ def process_agentic_chat_turn_task(
 
 
         # FRONTEND STATUS MESSAGE
-
         async_to_sync(channel_layer.group_send)(
             channel_name,
             {
@@ -2564,7 +2559,6 @@ def run_agentic_pipeline(
             }
 
         # ENSURE ORCHESTRATOR YAML EXISTS
-
         resolved_repo_name = (
             ensure_orchestrator_yaml_is_online(
                 repo_owner,

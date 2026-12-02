@@ -140,3 +140,39 @@ def evaluate_expectations(output: Any, assertions: dict[str, Any]) -> list[str]:
             failures.append(f"{path}: expected an empty value, got {actual!r}.")
 
     return failures
+
+
+def evaluate_trajectory(
+    events: Sequence[str],
+    expected_dag: Sequence[Sequence[str]],
+    must_not_call: Sequence[str] = (),
+) -> list[str]:
+    """Check ordering constraints and forbidden actions in a recorded agent trace.
+
+    Each ``expected_dag`` entry is a two-item edge ``[before, after]``. Events
+    may appear more than once (for example, retries); an edge passes when the
+    first ``before`` event occurs before the first ``after`` event.
+    """
+    failures: list[str] = []
+    first_seen: dict[str, int] = {}
+    for index, event in enumerate(events):
+        first_seen.setdefault(event, index)
+
+    for edge in expected_dag:
+        if len(edge) != 2 or not all(isinstance(item, str) and item for item in edge):
+            failures.append(f"Invalid trajectory edge: {edge!r}.")
+            continue
+        before, after = edge
+        if before not in first_seen:
+            failures.append(f"Expected event {before!r} was not recorded.")
+        if after not in first_seen:
+            failures.append(f"Expected event {after!r} was not recorded.")
+        if before in first_seen and after in first_seen and first_seen[before] >= first_seen[after]:
+            failures.append(f"Expected {before!r} before {after!r}.")
+
+    for forbidden in must_not_call:
+        if forbidden in events:
+            failures.append(f"Forbidden event {forbidden!r} was recorded.")
+
+    return failures
+
