@@ -20,8 +20,8 @@ class PipelineTrajectoryTests(SimpleTestCase):
             return verification_result
 
         def fake_post(*args, **kwargs):
-            events.append("dispatch_workflow")
-            dispatch_payloads.append(kwargs["json"]) #pretend that the operation happened and record that it was called
+            events.append("dispatch_workflow") #pretend that the operation happened and record that it was called
+            dispatch_payloads.append(kwargs["json"]) 
             return response
 
         channel_layer = Mock()
@@ -47,6 +47,8 @@ class PipelineTrajectoryTests(SimpleTestCase):
                 user_requested_rules={"pytest": {}},
                 pipeline_id="pipeline-test",
             )
+
+        print({"events":events}, {"dispatch_payloads":dispatch_payloads}, {"result":result})
 
         return events, dispatch_payloads, result
 

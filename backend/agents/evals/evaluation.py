@@ -1,3 +1,4 @@
+# trajectory evaluation
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -153,9 +154,10 @@ def evaluate_trajectory(
     may appear more than once (for example, retries); an edge passes when the
     first ``before`` event occurs before the first ``after`` event.
     """
-    failures: list[str] = []
+    failures: list[str] = []  #events = ["get_github_token","verify_repository_and_branch","dispatch_workflow"]
     first_seen: dict[str, int] = {}
     for index, event in enumerate(events):
+        print(f"Event {index}: {event}")
         first_seen.setdefault(event, index)
 
     for edge in expected_dag:

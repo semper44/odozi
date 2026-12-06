@@ -12,6 +12,9 @@ from celery.signals import before_task_publish, task_failure, task_postrun, task
 from opentelemetry import context, metrics, propagate, trace
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.django import DjangoInstrumentor
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -21,12 +24,28 @@ from opentelemetry.trace import Span, Status, StatusCode
 
 
 logger = logging.getLogger(__name__)
+# True once setup_telemetry() finishes, so i don't configure OpenTelemetry twice
 _INITIALIZED = False
+
+# Thread lock ensuring only one thread runs setup_telemetry() at startup
 _INITIALIZATION_LOCK = Lock()
+
+# Active Celery spans waiting to finish, keyed by Celery task_id:
+# Example: {"task-uuid-123": (SpanObject, ContextTokenObject)}
 _TASK_SPANS: dict[str, tuple[Span, Any]] = {}
+
+# Thread lock protecting _TASK_SPANS when multiple Celery threads add/remove spans
 _TASK_SPANS_LOCK = Lock()
+
+# Cached tuple of the 3 LLM metric instruments once created:
+# Holds: (calls_counter, tokens_counter, duration_histogram) or None before first use
 _LLM_METRICS: tuple[Any, Any, Any] | None = None
+
+# Cached tuple of the 2 HTTP metric instruments once created:
+# Holds: (requests_counter, duration_histogram) or None before first use
 _HTTP_METRICS: tuple[Any, Any] | None = None
+
+# Thread lock ensuring _LLM_METRICS and _HTTP_METRICS are each created only once
 _METRICS_LOCK = Lock()
 
 
@@ -73,12 +92,61 @@ def setup_telemetry() -> bool:
         task_failure.connect(_mark_task_failed, weak=False)
         task_postrun.connect(_finish_task_span, weak=False)
 
+        _setup_http_auto_instrumentation(tracer_provider, meter_provider)
+
         _INITIALIZED = True
         logger.info(
             "OpenTelemetry enabled for service %s",
             resource.attributes["service.name"],
         )
         return True
+
+
+def _setup_http_auto_instrumentation(
+    tracer_provider: TracerProvider,
+    meter_provider: MeterProvider,
+) -> None:
+    """Enable OTel auto-instrumentation for inbound Django and outbound HTTP calls.
+
+    Kept alongside OpenTelemetryRequestMiddleware intentionally so both can be
+    compared side by side in traces and metrics.
+    """
+    # Incoming HTTP (Django WSGI + ASGI):
+    # DjangoInstrumentor().instrument() inserts OTel's _DjangoMiddleware at index 0
+    # of settings.MIDDLEWARE (right before OpenTelemetryRequestMiddleware).
+    # Because OpenTelemetryRequestMiddleware is left untouched, every incoming
+    # Django HTTP request emits TWO server spans (OTel's outer span +
+    # odozi.http's inner child span) and TWO sets of HTTP metrics
+    # (http.server.duration / http.server.active_requests vs. odozi.http.server.*).
+    # Unlike OpenTelemetryRequestMiddleware's strict allowlist, _DjangoMiddleware
+    # captures host/URL/peer IP and exceptions by default.
+    django_instrumentor = DjangoInstrumentor()
+    if not django_instrumentor.is_instrumented_by_opentelemetry:
+        django_instrumentor.instrument(
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+        )
+
+    # Outgoing HTTP via `requests` (e.g., GitHub API, Cloudinary):
+    # Creates child CLIENT spans and `http.client.duration` metrics automatically.
+    # OTLP HTTP exporters suppress instrumentation internally during export, so
+    # exporting telemetry does not trigger recursive HTTP spans.
+    requests_instrumentor = RequestsInstrumentor()
+    if not requests_instrumentor.is_instrumented_by_opentelemetry:
+        requests_instrumentor.instrument(
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+        )
+
+    # Outgoing sync/async HTTP via `httpx` (used internally by openai, google-genai, etc.):
+    # Creates child CLIENT spans inside llm_call(...) showing raw HTTP/retry latency
+    # underneath the manual LLM span.
+    httpx_instrumentor = HTTPXClientInstrumentor()
+    if not httpx_instrumentor.is_instrumented_by_opentelemetry:
+        httpx_instrumentor.instrument(
+            tracer_provider=tracer_provider,
+            meter_provider=meter_provider,
+        )
 
 
 def _inject_task_trace_context(
@@ -360,3 +428,4 @@ def trace_span(
             span.set_attribute("error.type", type(exc).__name__)
             span.set_status(Status(StatusCode.ERROR))
             raise
+
