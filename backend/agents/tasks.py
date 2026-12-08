@@ -28,7 +28,12 @@ from .custom_functions import rule_classes
 from account_profile.models import GitHubRepository, UserProfileModel, Workspace
 from django_python.schema import OrchestratorAction 
 from django_python.schema import FollowUpJudgment
-from agents.guardrails import check_orchestrator_action
+from agents.guardrails import (
+    check_assistant_output,
+    check_orchestrator_action,
+    check_user_input,
+    sanitize_retrieved_context,
+)
 from agents.judging import (
     compact_judge_evidence,
     compact_task_results,
@@ -1179,6 +1184,53 @@ def process_agentic_chat_turn_task(
             },
         )
 
+    # Input & Topic Guardrail: block prompt injections, live secrets/PII, abuse,
+    # and clearly off-topic requests BEFORE invoking the orchestrator LLM.
+    with trace_span("guardrails.input_validation") as input_guardrail_span:
+        input_rails_result = check_user_input(prompt_text.strip())
+    input_rail_status = str(
+        getattr(input_rails_result.status, "value", input_rails_result.status)
+    ).casefold()
+    input_guardrail_span.set_attribute("guardrails.status", input_rail_status)
+    if input_rail_status == "blocked":
+        refusal_message = (
+            input_rails_result.content
+            or "I couldn't process that request safely. Please rephrase without raw secrets or restricted instructions."
+        )
+        with transaction.atomic():
+            # Store a redacted placeholder if the input was blocked so raw secrets
+            # or injection payloads are not re-fed into future LLM history.
+            ChatMessage.objects.create(
+                session=session,
+                role="user",
+                content="[Blocked by input guardrails]",
+            )
+            ChatMessage.objects.create(
+                session=session,
+                role="ai",
+                content=refusal_message,
+            )
+        async_to_sync(channel_layer.group_send)(
+            channel_name,
+            {
+                "type": "chat_message",
+                "payload": {
+                    "type": "chat",
+                    "keep_loading": False,
+                    "raw_output": {
+                        "ui_layout_route": "CHAT",
+                        "chat_response": refusal_message,
+                    },
+                    "usage": {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cost": 0,
+                    },
+                },
+            },
+        )
+        return
+
     with transaction.atomic():
         # reading this session's history after creating or validating the row.
         past_messages = list(
@@ -1192,24 +1244,27 @@ def process_agentic_chat_turn_task(
     history_payload = []
 
     for msg in past_messages:
+        # Scrub any secrets or injection patterns from retrieved DB chat history
+        # before sending conversation context back to the LLM.
+        safe_content = sanitize_retrieved_context(msg.content)
 
         if msg.role == "user":
-            history_messages.append(HumanMessage(content=msg.content))
+            history_messages.append(HumanMessage(content=safe_content))
 
             history_payload.append({
                 "role": "user",
-                "content": msg.content
+                "content": safe_content
             })
 
         elif msg.role == "ai":
 
             history_messages.append(
-                AIMessage(content=msg.content)
+                AIMessage(content=safe_content)
             )
 
             history_payload.append({
                 "role": "ai",
-                "content": msg.content
+                "content": safe_content
             })
 
 
@@ -3428,6 +3483,23 @@ def agentic_chat_follow_up(
 
         final_chat_response = add_full_report_link(result.chat_response, pipeline_id)
         final_chat_response += f"\n\n---\n\n{format_quality_note(evaluation)}"
+
+        # Output Safety Rail: ensure the generated follow-up summary does not
+        # leak system instructions, raw credentials, or toxic text.
+        with trace_span("guardrails.follow_up_output_validation") as out_span:
+            out_rails_result = check_assistant_output(final_chat_response)
+        out_rail_status = str(
+            getattr(out_rails_result.status, "value", out_rails_result.status)
+        ).casefold()
+        out_span.set_attribute("guardrails.status", out_rail_status)
+        if out_rail_status == "blocked":
+            safe_fallback = (
+                out_rails_result.content
+                or "I couldn't share that summary safely because it contained restricted or sensitive content."
+            )
+            final_chat_response = add_full_report_link(safe_fallback, pipeline_id)
+            final_chat_response += f"\n\n---\n\n{format_quality_note(evaluation)}"
+
         full_report_url = pipeline_report_url(pipeline_id) if pipeline_id else None
 
         # Save conversation
@@ -3608,6 +3680,9 @@ def handle_backend_error_followup( self,
 
     error_data = error_data or {}
     error_data["child_errors"] = normalized_child_errors
+    # Scrub raw credentials or prompt-injection payloads from retrieved system errors
+    # before sending error_data into the follow-up LLM.
+    safe_error_data = sanitize_retrieved_context(error_data)
     
 
     session = ChatSession.objects.get(pk=session_id)
@@ -3638,7 +3713,7 @@ def handle_backend_error_followup( self,
         with get_openai_callback() as callback:
             result = chain.invoke({
                 "history": history_messages,
-                "input": json.dumps(error_data) # Send the error dictionary here
+                "input": json.dumps(safe_error_data) # Send the sanitized error dictionary here
             })
         record_llm_tokens(
             llm_span,
@@ -3648,12 +3723,25 @@ def handle_backend_error_followup( self,
             callback.completion_tokens,
         )
 
+    # Output Safety Rail on error-explanation text before saving or broadcasting.
+    with trace_span("guardrails.error_output_validation") as err_out_span:
+        err_rails_result = check_assistant_output(result.chat_response)
+    err_rail_status = str(
+        getattr(err_rails_result.status, "value", err_rails_result.status)
+    ).casefold()
+    err_out_span.set_attribute("guardrails.status", err_rail_status)
+    safe_error_chat_response = result.chat_response
+    if err_rail_status == "blocked":
+        safe_error_chat_response = (
+            err_rails_result.content
+            or "An error occurred while running your request, and the raw details were withheld for safety."
+        )
 
     with transaction.atomic():
         # Save a system note tracking user context alignment
-        ChatMessage.objects.create(session=session, role="user", content=f"[System Error Handled: {json.dumps(error_data)}]")
+        ChatMessage.objects.create(session=session, role="user", content=f"[System Error Handled: {json.dumps(safe_error_data)}]")
         # Save the friendly question the LLM built
-        ChatMessage.objects.create(session=session, role="ai", content=result.chat_response)
+        ChatMessage.objects.create(session=session, role="ai", content=safe_error_chat_response)
 
     #  Broadcast the message down to the screen over WebSockets
     channel_layer = get_channel_layer()
@@ -3663,7 +3751,7 @@ def handle_backend_error_followup( self,
             "type": "chat_message",
             "payload": {
                 "type": "orchestration_result",
-                "raw_output": { "chat_response": result.chat_response}
+                "raw_output": { "chat_response": safe_error_chat_response}
             }
         }
     )

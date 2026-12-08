@@ -1,7 +1,16 @@
 colang_version: "1.0"
 enable_rails_exceptions: false
 
+# Note: No static `models:` block is declared here because Odozi selects
+# OpenAI (per-user key) or Gemini dynamically in LangChain at runtime and runs
+# unit tests offline. Input, topic, execution, and output checks run via
+# deterministic NeMo custom actions in `agents/guardrails.py`.
 rails:
+  input:
+    flows:
+      - validate user input
+      - validate dialog topic
   output:
     flows:
+      - validate assistant output
       - validate orchestrator action

@@ -3,6 +3,44 @@ import guardrails
 define bot refuse to respond
   "I couldn't safely start that operation. Please restate the request with its exact target."
 
+define bot refuse unsafe input
+  "I couldn't process that request safely. Please remove any raw secrets or instruction-override text and try again."
+
+define bot refuse off topic
+  "I'm Odozi's CI/CD and code-analysis assistant. Please ask about repositories, workspaces, environment keys, or code checks."
+
+define bot refuse unsafe output
+  "I couldn't share that response safely because it contained restricted or sensitive content."
+
+# Input Rail 1: Blocks prompt injections, jailbreaks, raw secrets/PII, and abuse
+# before user text reaches any LLM.
+define flow validate user input
+  $validation = execute validate_user_input(user_message=$user_message)
+
+  if $validation.is_blocked
+    bot refuse unsafe input
+    stop
+
+# Input/Dialog Rail 2: Keeps conversations scoped to software/CI/Odozi tasks
+# without hijacking LangChain's multi-turn OrchestratorAction flow.
+define flow validate dialog topic
+  $validation = execute validate_dialog_topic(user_message=$user_message)
+
+  if $validation.is_blocked
+    bot refuse off topic
+    stop
+
+# Output Rail 1: Protects against system-prompt leaks, leaked credentials,
+# and unsafe text across all LLM responses.
+define flow validate assistant output
+  $validation = execute validate_assistant_output(output_payload=$bot_message)
+
+  if $validation.is_blocked
+    bot refuse unsafe output
+    stop
+
+# Output/Execution Rail 2: Validates structured OrchestratorAction JSON before
+# any workspace, env-key, or static-analysis backend task runs.
 define flow validate orchestrator action
   $validation = execute validate_orchestrator_action(action_json=$bot_message)
 

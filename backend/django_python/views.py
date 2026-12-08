@@ -12,6 +12,7 @@ from django.core.cache import cache
 from django.contrib.auth.models import User
 from django.conf import settings
 
+from agents.guardrails import check_assistant_output, check_user_input
 from agents.tasks import process_scan_payload_task
 from account_profile.models import GitHubRepository, Workspace, UserLLMConfig
 from .models import UserProfileModel
@@ -735,6 +736,25 @@ class AITestSummaryView(APIView):
         user_input = request.data.get("message", "")
         memory_history = []  # Loaded from my DB as shown earlier
 
+        # Input & Topic Guardrail: block prompt injections, live secrets/PII,
+        # and off-topic prompts before calling Gemini. (Note: we intentionally do
+        # not run validate_orchestrator_action on this view's output because it
+        # uses a legacy JSON schema distinct from OrchestratorAction.)
+        input_rails_result = check_user_input(str(user_input).strip())
+        input_status = str(
+            getattr(input_rails_result.status, "value", input_rails_result.status)
+        ).casefold()
+        if input_status == "blocked":
+            return Response(
+                {
+                    "error": (
+                        input_rails_result.content
+                        or "Input was blocked by safety guardrails."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
 
         # Write my master orchestrator instructions and rule descriptions here.
         system_instruction_text = """
@@ -890,6 +910,22 @@ class AITestSummaryView(APIView):
             print(f"💰 TOTAL USD RUNTIME COST:     ${total_cost:.5f}")
             print("===========================================\n")
 
+
+        # Output Safety Rail: block system-prompt leaks or raw secret exposure.
+        output_rails_result = check_assistant_output(raw_string_response)
+        output_status = str(
+            getattr(output_rails_result.status, "value", output_rails_result.status)
+        ).casefold()
+        if output_status == "blocked":
+            return Response(
+                {
+                    "error": (
+                        output_rails_result.content
+                        or "AI output was blocked by safety guardrails."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Strip away any markdown formatting elements if the model hallucinated them
         clean_json_string = raw_string_response.replace("```json", "").replace("```", "").strip()
