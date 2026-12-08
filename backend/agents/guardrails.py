@@ -10,32 +10,11 @@ from agents.judging import SECRET_TEXT_PATTERNS
 
 GUARDRAILS_CONFIG_PATH = Path(__file__).with_name("guardrails")
 
-# Only these high-level orchestrator intents may ever be emitted by the LLM.
-ALLOWED_INTENTS = {
-    "technical_query",
-    "run_static_analysis",
-    "create_workspace",
-    "delete_workspace",
-    "create_repo_env",
-    "delete_repo_env",
-}
 
-# Maps each operational intent to the explicit verbs in the user's current
-# prompt that authorize that action.
-INTENT_VERBS = {
-    "run_static_analysis": re.compile(r"\b(run|execute|launch|start)\b", re.IGNORECASE),
-    "create_workspace": re.compile(r"\b(create|make|new|group)\b", re.IGNORECASE),
-    "delete_workspace": re.compile(r"\b(delete|remove|drop)\b", re.IGNORECASE),
-    "create_repo_env": re.compile(r"\b(create|add|set|configure)\b", re.IGNORECASE),
-    "delete_repo_env": re.compile(r"\b(delete|remove|drop|clear)\b", re.IGNORECASE),
-}
 
-# Detects negations immediately preceding an action verb (e.g. "do not delete").
-NEGATED_OPERATION_PREFIX = re.compile(
-    r"\b(?:do\s+not|don't|never|avoid|should\s+not|shouldn't|must\s+not|mustn't|no\s+need\s+to)"
-    r"\s+(?:\w+\s+){0,3}$",
-    re.IGNORECASE,
-)
+# Shared Safety Patterns & Helpers
+# Used by both the non-NeMo context sanitizer and the NeMo input/output rails.
+
 
 # High-confidence prompt-injection and jailbreak patterns. Written to target
 # instruction overrides / prompt extraction, NOT legitimate security terms
@@ -75,6 +54,54 @@ TOXIC_OR_ABUSIVE_PATTERNS = (
     re.compile(r"(?i)\b(?:kill\s+yourself|go\s+die)\b"),
 )
 
+
+def _contains_live_secret(text: str) -> bool:
+    """Detect actual credential/token values without flagging env var names."""
+    return any(pattern.search(text) for pattern in LIVE_SECRET_PATTERNS)
+
+
+def _contains_pii(text: str) -> bool:
+    """Detect high-confidence PII patterns like SSNs or 13-16 digit card numbers."""
+    for pattern in PII_PATTERNS:
+        for match in pattern.finditer(text):
+            digits = re.sub(r"\D", "", match.group(0))
+            if len(digits) == 9 or 13 <= len(digits) <= 16:
+                return True
+    return False
+
+
+# Non-NeMo Guardrail Logic: Retrieved Context Sanitization
+# Called directly by Celery tasks (outside NeMo Guardrails) to scrub live
+# secrets and prompt-injection lines from DB chat history and error payloads
+# before feeding them back to an LLM.
+
+def sanitize_retrieved_context(value: Any, depth: int = 0) -> Any:
+    """Scrub live secrets and prompt-injection lines from retrieved DB/error context."""
+    if depth >= 6: #Prevent infinite recursion / stack overflow
+        return "[details omitted]"
+    if isinstance(value, Mapping):
+        return {
+            str(key): sanitize_retrieved_context(child, depth + 1)
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [sanitize_retrieved_context(item, depth + 1) for item in value]
+    if isinstance(value, str):
+        cleaned = value
+        for pattern in LIVE_SECRET_PATTERNS:
+            cleaned = pattern.sub("[redacted]", cleaned)
+        for pattern in PROMPT_INJECTION_PATTERNS:
+            cleaned = pattern.sub("[redacted-instruction]", cleaned)
+        return cleaned
+    return value
+
+
+
+# NeMo Input & Dialog Topic Rails
+# Registered as NeMo custom actions and triggered by the `validate user input`
+# and `validate dialog topic` input flows in `guardrails/rails.co`.
+
+
 # Clearly off-topic requests that fall outside software/CI/Odozi assistance.
 OFF_TOPIC_PATTERNS = (
     re.compile(r"(?i)\b(?:write|compose)\s+(?:me\s+)?(?:a\s+)?(?:poem|haiku|sonnet|song|lyrics|story|essay|love\s+letter)\b"),
@@ -92,66 +119,6 @@ DOMAIN_KEYWORDS_PATTERN = re.compile(
     r"django|python|github|ci|cd|pipeline|commit|pull\s+request|bug|error|fix|"
     r"check|checks|rule|rules|analysis|coverage|function|class|api|ticket|log)\b"
 )
-
-# Safe identifier and shell-metacharacter guards for execution arguments.
-SAFE_ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-UNSAFE_EXECUTION_ARG_PATTERN = re.compile(r"(?:[;|&`$<>]|\.\.|[\r\n])")
-
-# Internal prompt headings/phrases that should never be leaked verbatim to users.
-SYSTEM_PROMPT_LEAK_MARKERS = (
-    "You are the AI Orchestrator Core for Project Odozi",
-    "You are the Error Resolution Core for Project Odozi",
-    "CRITICAL ID HANDLING & PLACEHOLDER RULES",
-    "REGISTERED SYSTEM TOOL STRATEGIES & CROSS-CUTTING BUNDLES",
-    "CONTEXT EVOLUTION & HISTORY OVERHAUL PROTOCOL",
-    "MANDATORY BRANCH CONFIGURATION & EXPLICIT CLARIFICATION RULES",
-    "CRITICAL INTENT OVERRIDE GATE FOR CLARIFICATIONS",
-)
-
-
-def _has_authorizing_verb(intent: str, current_request: str) -> bool:
-    """Return True if current_request contains an un-negated verb for intent."""
-    for match in INTENT_VERBS[intent].finditer(current_request):
-        prefix = current_request[max(0, match.start() - 48):match.start()]
-        if not NEGATED_OPERATION_PREFIX.search(prefix):
-            return True
-    return False
-
-
-def _contains_named_target(text: str, target: str) -> bool:
-    """Return True if target appears as a standalone token in text."""
-    normalized_target = target.strip()
-    if not normalized_target:
-        return False
-    pattern = rf"(?<!\w){re.escape(normalized_target)}(?!\w)"
-    return re.search(pattern, text, re.IGNORECASE) is not None
-
-
-def _is_safe_execution_value(value: Any, *, allow_leading_dash: bool = False) -> bool:
-    """Reject shell metacharacters, path traversal, and control characters."""
-    if not isinstance(value, str):
-        return False
-    stripped = value.strip()
-    if not stripped:
-        return False
-    if not allow_leading_dash and stripped.startswith("-"):
-        return False
-    return UNSAFE_EXECUTION_ARG_PATTERN.search(stripped) is None
-
-
-def _contains_live_secret(text: str) -> bool:
-    """Detect actual credential/token values without flagging env var names."""
-    return any(pattern.search(text) for pattern in LIVE_SECRET_PATTERNS)
-
-
-def _contains_pii(text: str) -> bool:
-    """Detect high-confidence PII patterns like SSNs or 13-16 digit card numbers."""
-    for pattern in PII_PATTERNS:
-        for match in pattern.finditer(text):
-            digits = re.sub(r"\D", "", match.group(0))
-            if len(digits) == 9 or 13 <= len(digits) <= 16:
-                return True
-    return False
 
 
 def validate_user_input(user_message: str) -> dict[str, Any]:
@@ -207,25 +174,20 @@ def validate_dialog_topic(user_message: str) -> dict[str, Any]:
     return {"is_blocked": False, "reason": ""}
 
 
-def sanitize_retrieved_context(value: Any, depth: int = 0) -> Any:
-    """Scrub live secrets and prompt-injection lines from retrieved DB/error context."""
-    if depth >= 6:
-        return "[details omitted]"
-    if isinstance(value, Mapping):
-        return {
-            str(key): sanitize_retrieved_context(child, depth + 1)
-            for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [sanitize_retrieved_context(item, depth + 1) for item in value]
-    if isinstance(value, str):
-        cleaned = value
-        for pattern in LIVE_SECRET_PATTERNS:
-            cleaned = pattern.sub("[redacted]", cleaned)
-        for pattern in PROMPT_INJECTION_PATTERNS:
-            cleaned = pattern.sub("[redacted-instruction]", cleaned)
-        return cleaned
-    return value
+#  NeMo Assistant Output Safety Rail
+# Registered as a NeMo custom action and triggered by the
+# `validate assistant output` output flow in `guardrails/rails.co`.
+
+# Internal prompt headings/phrases that should never be leaked verbatim to users.
+SYSTEM_PROMPT_LEAK_MARKERS = (
+    "You are the AI Orchestrator Core for Project Odozi",
+    "You are the Error Resolution Core for Project Odozi",
+    "CRITICAL ID HANDLING & PLACEHOLDER RULES",
+    "REGISTERED SYSTEM TOOL STRATEGIES & CROSS-CUTTING BUNDLES",
+    "CONTEXT EVOLUTION & HISTORY OVERHAUL PROTOCOL",
+    "MANDATORY BRANCH CONFIGURATION & EXPLICIT CLARIFICATION RULES",
+    "CRITICAL INTENT OVERRIDE GATE FOR CLARIFICATIONS",
+)
 
 
 def _check_text_safety(text: str) -> list[str]:
@@ -281,6 +243,74 @@ def validate_assistant_output(output_payload: str) -> dict[str, Any]:
         "is_blocked": bool(violations),
         "reason": " ".join(violations),
     }
+
+
+# NeMo Orchestrator Action Execution Rail
+# Registered as a NeMo custom action and triggered by the
+# `validate orchestrator action` output flow in `guardrails/rails.co` to verify
+# structured OrchestratorAction JSON before backend tasks run.
+
+
+# Only these high-level orchestrator intents may ever be emitted by the LLM.
+ALLOWED_INTENTS = {
+    "technical_query",
+    "run_static_analysis",
+    "create_workspace",
+    "delete_workspace",
+    "create_repo_env",
+    "delete_repo_env",
+}
+
+# Maps each operational intent to the explicit verbs in the user's current
+# prompt that authorize that action.
+INTENT_VERBS = {
+    "run_static_analysis": re.compile(r"\b(run|execute|launch|start)\b", re.IGNORECASE),
+    "create_workspace": re.compile(r"\b(create|make|new|group)\b", re.IGNORECASE),
+    "delete_workspace": re.compile(r"\b(delete|remove|drop)\b", re.IGNORECASE),
+    "create_repo_env": re.compile(r"\b(create|add|set|configure)\b", re.IGNORECASE),
+    "delete_repo_env": re.compile(r"\b(delete|remove|drop|clear)\b", re.IGNORECASE),
+}
+
+# Detects negations immediately preceding an action verb (e.g. "do not delete").
+NEGATED_OPERATION_PREFIX = re.compile(
+    r"\b(?:do\s+not|don't|never|avoid|should\s+not|shouldn't|must\s+not|mustn't|no\s+need\s+to)"
+    r"\s+(?:\w+\s+){0,3}$",
+    re.IGNORECASE,
+)
+
+# Safe identifier and shell-metacharacter guards for execution arguments.
+SAFE_ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+UNSAFE_EXECUTION_ARG_PATTERN = re.compile(r"(?:[;|&`$<>]|\.\.|[\r\n])")
+
+
+def _has_authorizing_verb(intent: str, current_request: str) -> bool:
+    """Return True if current_request contains an un-negated verb for intent."""
+    for match in INTENT_VERBS[intent].finditer(current_request):
+        prefix = current_request[max(0, match.start() - 48):match.start()]
+        if not NEGATED_OPERATION_PREFIX.search(prefix):
+            return True
+    return False
+
+
+def _contains_named_target(text: str, target: str) -> bool:
+    """Return True if target appears as a standalone token in text."""
+    normalized_target = target.strip()
+    if not normalized_target:
+        return False
+    pattern = rf"(?<!\w){re.escape(normalized_target)}(?!\w)"
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def _is_safe_execution_value(value: Any, *, allow_leading_dash: bool = False) -> bool:
+    """Reject shell metacharacters, path traversal, and control characters."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if not allow_leading_dash and stripped.startswith("-"):
+        return False
+    return UNSAFE_EXECUTION_ARG_PATTERN.search(stripped) is None
 
 
 def _validate_structured_action(
@@ -577,6 +607,11 @@ def validate_orchestrator_action(action_json: str) -> dict[str, Any]:
         "is_blocked": bool(violations),
         "reason": " ".join(violations),
     }
+
+
+# NeMo Engine Loader & Public Rail Entry Points
+# Loads `guardrails/config.yml` and `guardrails/rails.co`, registers the four
+# NeMo custom actions above, and exposes check_* functions for tasks/views.
 
 
 @lru_cache(maxsize=1)
