@@ -188,12 +188,12 @@ def dashboard_view(request):
         print("")
         print(list(db_user.user_history.all().values("history", "session")))
         print(cached_repos)
-        print(f"⚡ [CACHE HIT] Serving repositories for '{username}' instantly from Redis RAM.")
+        print(f"[CACHE HIT] Serving repositories for '{username}' instantly from Redis RAM.")
         # Handle string parsing dependencies if using raw serialization
         # cleaned_repos = json.loads(cached_repos) if isinstance(cached_repos, str) else cached_repos
         response = JsonResponse(cached_repos, status=200)
     else:
-        print(f"🌐 [CACHE MISS] Querying fresh data'{github_access_token}'...")
+        print(f"[CACHE MISS] Querying fresh data'{github_access_token}'...")
         repos_url = f"https://api.github.com/users/{username}/repos"
         headers = {
             "Authorization": f"Bearer {github_access_token}",
@@ -203,11 +203,11 @@ def dashboard_view(request):
 
         try:
             github_res = requests.get(repos_url, headers=headers, params={"per_page": 100, "sort": "updated"}, timeout=5.0)
-            print(f"📊 [GITHUB API] External status responded: {github_res.status_code}")
+            print(f"[GITHUB API] External status responded: {github_res.status_code}")
             repositories_data = github_res.json() if github_res.status_code == 200 else []
             github_res_status = github_res.status_code
         except requests.RequestException as e:
-            print(f"❌ [GITHUB API] Error occurred while fetching repositories: {e}")
+            print(f"[GITHUB API] Error occurred while fetching repositories: {e}")
             repositories_data = []
 
         print("dashboard-repo-data", repositories_data)
@@ -260,6 +260,8 @@ def dashboard_view(request):
 
         print("VDM", db_user.user_history.all())
 
+        llm_config = getattr(db_user, "llm_config", None)
+
         user_details = {
             "repositories": cleaned_repos,
             "repo_selection":serialized_repo_selection,
@@ -272,8 +274,8 @@ def dashboard_view(request):
             "username": username,
             "user_id": user_id,
             "expires_at":expires_at,
-            "provider" : db_user.llm_config.provider,# type: ignore
-            "model_name" : db_user.llm_config.model_name # type: ignore
+            "provider": llm_config.provider if llm_config else None,
+            "model_name": llm_config.model_name if llm_config else None,
         }
         print("")
         print("user_details", user_details)

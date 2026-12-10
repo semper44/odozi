@@ -9,12 +9,15 @@ from django.test import RequestFactory, TestCase, override_settings
 from rest_framework.test import APIRequestFactory
 
 from account_profile.models import UserLLMConfig, Workspace, WorkspaceMembership
+from account_profile.serializers import OdoziCustomRefreshToken
 from account_profile.views import (
     SaveLLMConfigView,
     github_push_webhook,
     github_login_view,
     github_callback_view,
 )
+from django_python.models import UserProfileModel
+from django_python.views import dashboard_view
 
 
 @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
@@ -25,21 +28,56 @@ class AccountProfileViewTests(TestCase):
         self.api_factory = APIRequestFactory()
 
     def test_save_llm_config_view_persists_encrypted_settings(self):
+        User.objects.create_user(username="first-user", password="secret")
         user = User.objects.create_user(username="tester", password="secret")
+        self.assertNotEqual(user.pk, 1)
+        token = str(OdoziCustomRefreshToken.for_user(user).access_token)
         request = self.api_factory.post(
-            "/account_profile/save-llm-config/",
+            "/account/api/ai/config/save/",
             {"provider": "openai", "model_name": "gpt-4.1", "api_key": "secret-key"},
             format="json",
         )
+        request.COOKIES["jwt_access_token"] = token
 
-        with patch("account_profile.views.User.objects.get", return_value=user):
-            response = SaveLLMConfigView.as_view()(request)
+        response = SaveLLMConfigView.as_view()(request)
 
         self.assertEqual(response.status_code, 200)
         config = UserLLMConfig.objects.get(user=user)
         self.assertEqual(config.provider, "openai")
         self.assertEqual(config.model_name, "gpt-4.1")
         self.assertTrue(config.get_api_key())
+        self.assertFalse(UserLLMConfig.objects.filter(user_id=1).exists())
+
+    def test_save_llm_config_view_rejects_unauthenticated_request(self):
+        request = self.api_factory.post(
+            "/account/api/ai/config/save/",
+            {"provider": "openai", "model_name": "gpt-4.1", "api_key": "secret-key"},
+            format="json",
+        )
+
+        response = SaveLLMConfigView.as_view()(request)
+
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_dashboard_view_handles_missing_llm_config(self):
+        user = User.objects.create_user(username="no-llm-user", password="secret")
+        UserProfileModel.objects.create(user=user, installed_github=False)
+        token = str(OdoziCustomRefreshToken.for_user(user).access_token)
+        request = self.factory.post("/dashboard/")
+        request.COOKIES["jwt_access_token"] = token
+
+        with patch("django_python.views.get_browser_family", return_value="test-browser"), patch(
+            "django_python.views.requests.get"
+        ) as mock_get:
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.json.return_value = []
+            response = dashboard_view(request)
+
+        self.assertEqual(response.status_code, 200)
+        cached = cache.get(f"user:repos:{user.pk}")
+        self.assertIsNotNone(cached)
+        self.assertIsNone(cached["provider"])
+        self.assertIsNone(cached["model_name"])
 
     def test_github_push_webhook_rejects_invalid_signature(self):
         payload = b'{"ref": "refs/heads/main"}'

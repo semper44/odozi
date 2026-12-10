@@ -697,8 +697,8 @@ def github_push_webhook(request):
 class SaveLLMConfigView(APIView):
     """Persist encrypted LLM provider settings for the application user."""
 
-    # authentication_classes = [HttpOnlyCookieJWTAuthentication]
-    # permission_classes = [IsAuthenticated]
+    authentication_classes = [HttpOnlyCookieJWTAuthentication]
+    permission_classes = [IsAuthenticated]
 
     @extend_schema(
         summary="Save LLM configuration",
@@ -724,7 +724,7 @@ class SaveLLMConfigView(APIView):
         provider = request.data.get("provider")
         model_name = request.data.get("model_name")
         api_key = request.data.get("api_key")
-        user = User.objects.get(pk=1)
+        user = request.user
         print("sense",request.data)
 
         # Basic Parameter Boundaries Protection
